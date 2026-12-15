@@ -207,6 +207,37 @@ SCHEMA = [
     )""",
     "CREATE INDEX IF NOT EXISTS tier_placements_list ON tier_placements (list_id, item_idx)",
     "CREATE INDEX IF NOT EXISTS tier_placements_voter ON tier_placements (list_id, voter_id)",
+    # Raffles: one entry per browser and per name; the server draws winners.
+    """CREATE TABLE IF NOT EXISTS raffles (
+        id          TEXT PRIMARY KEY,
+        title       TEXT NOT NULL,
+        admin_token TEXT NOT NULL,
+        closed      INTEGER NOT NULL DEFAULT 0,
+        created_at  BIGINT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS raffle_entries (
+        raffle_id  TEXT NOT NULL,
+        entry_id   TEXT NOT NULL,
+        voter_id   TEXT NOT NULL,
+        name       TEXT NOT NULL,
+        name_key   TEXT NOT NULL,
+        removed    INTEGER NOT NULL DEFAULT 0,
+        created_at BIGINT NOT NULL,
+        PRIMARY KEY (raffle_id, entry_id),
+        UNIQUE (raffle_id, voter_id),
+        UNIQUE (raffle_id, name_key)
+    )""",
+    # UNIQUE (raffle_id, seq) stops two simultaneous "draw" clicks from both landing.
+    """CREATE TABLE IF NOT EXISTS raffle_draws (
+        raffle_id  TEXT NOT NULL,
+        seq        INTEGER NOT NULL,
+        entry_id   TEXT NOT NULL,
+        name       TEXT NOT NULL,
+        created_at BIGINT NOT NULL,
+        UNIQUE (raffle_id, seq)
+    )""",
+    # ...and nobody can win the same raffle twice, even with racing draws.
+    "CREATE UNIQUE INDEX IF NOT EXISTS raffle_draws_entry ON raffle_draws (raffle_id, entry_id)",
 ]
 
 
@@ -625,6 +656,166 @@ def admin_tierlist(list_id: str, body: Admin):
     return {"ok": True, "closed": body.closed}
 
 
+# ---------- raffles ----------
+
+MAX_ENTRY_NAME = 25
+
+
+class CreateRaffle(BaseModel):
+    title: str = Field(min_length=1, max_length=MAX_TITLE)
+
+
+class EnterRaffle(BaseModel):
+    name: str = Field(max_length=100)
+
+
+class RaffleAdmin(BaseModel):
+    admin_token: str
+    action: str                 # list | draw | close | open | remove
+    entry_id: str | None = None
+
+
+def raffle_state(raffle_id: str, fresh: bool = False) -> dict:
+    key = "r:" + raffle_id
+    now = time.monotonic()
+    hit = _cache.get(key)
+    if hit and not fresh and now - hit[0] < CACHE_TTL:
+        return hit[1]
+    with db() as c:
+        r = c.one("SELECT id, title, closed FROM raffles WHERE id = ?", (raffle_id,))
+        if not r:
+            raise HTTPException(404, "Raffle not found")
+        count = int(c.one("SELECT COUNT(*) AS n FROM raffle_entries WHERE raffle_id = ? AND removed = 0",
+                          (raffle_id,))["n"])
+        draws = [
+            {"seq": d["seq"], "name": d["name"], "at": d["created_at"]}
+            for d in c.all("SELECT seq, name, created_at FROM raffle_draws WHERE raffle_id = ? ORDER BY seq",
+                           (raffle_id,))
+        ]
+        # A random handful of names to fill the spinning reel animation.
+        reel = [x["name"] for x in c.all(
+            "SELECT name FROM raffle_entries WHERE raffle_id = ? AND removed = 0 ORDER BY RANDOM() LIMIT 40",
+            (raffle_id,))]
+    state = {"id": r["id"], "title": r["title"], "closed": bool(r["closed"]),
+             "entries": count, "draws": draws, "reel": reel}
+    if len(_cache) > 10000:
+        _cache.clear()
+    _cache[key] = (now, state)
+    return state
+
+
+def _my_entry(raffle_id: str, vid: str):
+    with db() as c:
+        e = c.one("SELECT entry_id, name, removed FROM raffle_entries WHERE raffle_id = ? AND voter_id = ?",
+                  (raffle_id, vid))
+        if not e:
+            return None
+        won = c.one("SELECT 1 AS x FROM raffle_draws WHERE raffle_id = ? AND entry_id = ?",
+                    (raffle_id, e["entry_id"]))
+    return {"name": e["name"], "removed": bool(e["removed"]), "won": bool(won)}
+
+
+@app.post("/api/raffles")
+def create_raffle(body: CreateRaffle, request: Request):
+    if rate_limited(client_ip(request)):
+        raise HTTPException(429, "Slow down - too many raffles created. Try again later.")
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(400, "Title is required")
+    token = secrets.token_urlsafe(24)
+    for _ in range(10):
+        rid = new_id()
+        try:
+            with db() as c:
+                c.q("INSERT INTO raffles (id, title, admin_token, created_at) VALUES (?, ?, ?, ?)",
+                    (rid, title, token, int(time.time())))
+            return {"id": rid, "admin_token": token}
+        except IntegrityError:
+            continue
+    raise HTTPException(500, "Could not allocate id")
+
+
+@app.get("/api/raffles/{raffle_id}")
+def read_raffle(raffle_id: str, request: Request, me: int = 0):
+    state = raffle_state(raffle_id)
+    if not me:
+        return no_store(state)
+    return no_store({**state, "me": _my_entry(raffle_id, request.state.vid)})
+
+
+@app.post("/api/raffles/{raffle_id}/enter")
+def enter_raffle(raffle_id: str, body: EnterRaffle, request: Request):
+    vid = request.state.vid
+    state = raffle_state(raffle_id)
+    if state["closed"]:
+        raise HTTPException(410, "Entries are closed")
+    name = " ".join(body.name.split())[:MAX_ENTRY_NAME]
+    if not name:
+        raise HTTPException(400, "Enter your name")
+    try:
+        with db() as c:
+            c.q("INSERT INTO raffle_entries (raffle_id, entry_id, voter_id, name, name_key, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (raffle_id, secrets.token_hex(8), vid, name, name.lower(), int(time.time())))
+    except IntegrityError:
+        with db() as c:
+            mine = c.one("SELECT 1 AS x FROM raffle_entries WHERE raffle_id = ? AND voter_id = ?",
+                         (raffle_id, vid))
+        if mine:
+            raise HTTPException(409, "You're already entered in this raffle")
+        raise HTTPException(409, "That name is already entered. Use your exact chat name")
+    return no_store({**raffle_state(raffle_id, fresh=True), "me": _my_entry(raffle_id, vid)})
+
+
+@app.post("/api/raffles/{raffle_id}/admin")
+def admin_raffle(raffle_id: str, body: RaffleAdmin):
+    with db() as c:
+        r = c.one("SELECT admin_token FROM raffles WHERE id = ?", (raffle_id,))
+    if not r:
+        raise HTTPException(404, "Raffle not found")
+    if not hmac.compare_digest(r["admin_token"], body.admin_token):
+        raise HTTPException(403, "Not your raffle")
+
+    winner = None
+    if body.action in ("close", "open"):
+        with db() as c:
+            c.q("UPDATE raffles SET closed = ? WHERE id = ?", (int(body.action == "close"), raffle_id))
+    elif body.action == "remove":
+        if not body.entry_id:
+            raise HTTPException(400, "entry_id required")
+        with db() as c:
+            c.q("UPDATE raffle_entries SET removed = 1 WHERE raffle_id = ? AND entry_id = ?",
+                (raffle_id, body.entry_id))
+    elif body.action == "draw":
+        with db() as c:
+            pool = c.all(
+                "SELECT e.entry_id, e.name FROM raffle_entries e WHERE e.raffle_id = ? AND e.removed = 0"
+                " AND NOT EXISTS (SELECT 1 FROM raffle_draws d WHERE d.raffle_id = e.raffle_id"
+                " AND d.entry_id = e.entry_id)",
+                (raffle_id,))
+            if not pool:
+                raise HTTPException(400, "No eligible entries left to draw")
+            pick = secrets.choice(pool)
+            seq = int(c.one("SELECT COALESCE(MAX(seq), 0) AS m FROM raffle_draws WHERE raffle_id = ?",
+                            (raffle_id,))["m"]) + 1
+            try:
+                c.q("INSERT INTO raffle_draws (raffle_id, seq, entry_id, name, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (raffle_id, seq, pick["entry_id"], pick["name"], int(time.time())))
+            except IntegrityError:
+                raise HTTPException(409, "A draw is already in progress. Try again")
+        winner = {"seq": seq, "name": pick["name"]}
+    elif body.action != "list":
+        raise HTTPException(400, "Unknown action")
+
+    with db() as c:
+        entries = [
+            {"entry_id": e["entry_id"], "name": e["name"], "removed": bool(e["removed"])}
+            for e in c.all("SELECT entry_id, name, removed FROM raffle_entries WHERE raffle_id = ?"
+                           " ORDER BY created_at DESC LIMIT 2000", (raffle_id,))
+        ]
+    return no_store({**raffle_state(raffle_id, fresh=True), "entry_list": entries, "winner": winner})
+
+
 if DEBUG_IP:
     @app.get("/api/debug/ip")
     def debug_ip(request: Request):
@@ -668,6 +859,26 @@ def tier_page(list_id: str):
 @app.get("/t/{list_id}/overlay")
 def tier_overlay_page(list_id: str):
     return FileResponse(STATIC / "tier_overlay.html")
+
+
+@app.get("/raffle")
+def raffle_create_page():
+    return FileResponse(STATIC / "raffle_create.html")
+
+
+@app.get("/r/{raffle_id}")
+def raffle_page(raffle_id: str):
+    return FileResponse(STATIC / "raffle.html")
+
+
+@app.get("/r/{raffle_id}/overlay")
+def raffle_overlay_page(raffle_id: str):
+    return FileResponse(STATIC / "raffle_overlay.html")
+
+
+@app.get("/trunks")
+def trunks_page():
+    return FileResponse(STATIC / "trunks.html")
 
 
 @app.get("/favicon.ico", include_in_schema=False)

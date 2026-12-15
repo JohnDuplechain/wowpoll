@@ -80,14 +80,46 @@ function tileHTML(item, i, extra = "") {
   return `<div class="tile text ${extra}" data-i="${i}" title="${name}"><span>${name}</span></div>`;
 }
 
-// Recent polls/tier lists created in this browser, newest first.
+// Recent polls / tier lists / raffles created in this browser, newest first.
 function renderRecentList(section, list) {
   const all = Object.entries(MyPolls.all()).sort((a, b) => b[1].created - a[1].created).slice(0, 8);
   section.hidden = !all.length;
+  const kinds = { tier: ["t", "🏆 "], raffle: ["r", "🎟️ "] };
   list.innerHTML = all.map(([id, p]) => {
-    const tier = p.kind === "tier";
-    return `<a href="/${tier ? "t" : "p"}/${id}">${tier ? "🏆 " : ""}${esc(p.question)}</a>`;
+    const [path, mark] = kinds[p.kind] || ["p", ""];
+    return `<a href="/${path}/${id}">${mark}${esc(p.question)}</a>`;
   }).join("");
+}
+
+// ---------- raffle reel ----------
+function reelIdle(el, text) {
+  el.className = "reel idle";
+  el.innerHTML = `<div class="strip"><div class="cell">${esc(text)}</div></div>`;
+}
+function reelShow(el, name) {
+  el.className = "reel done";
+  el.innerHTML = `<div class="strip"><div class="cell">${esc(name)}</div></div>`;
+}
+// Slot-machine spin through random entrant names that slows down and lands on the winner.
+function spinReel(el, names, winner, duration = 5200) {
+  return new Promise(resolve => {
+    const pool = names.filter(n => n !== winner);
+    const cells = [];
+    for (let i = 0; i < 46; i++) cells.push(pool.length ? pool[Math.floor(Math.random() * pool.length)] : "• • •");
+    cells.push(winner);
+    el.className = "reel";
+    el.innerHTML = `<div class="strip">${cells.map(n => `<div class="cell">${esc(n)}</div>`).join("")}</div>`;
+    const strip = el.querySelector(".strip");
+    const h = el.clientHeight || 84;
+    strip.style.transform = "translateY(0)";
+    strip.getBoundingClientRect(); // flush so the transition runs
+    strip.style.transition = `transform ${duration}ms cubic-bezier(.06,.62,.12,1)`;
+    strip.style.transform = `translateY(-${(cells.length - 1) * h}px)`;
+    let finished = false;
+    const done = () => { if (finished) return; finished = true; el.classList.add("done"); resolve(); };
+    strip.addEventListener("transitionend", done, { once: true });
+    setTimeout(done, duration + 300);
+  });
 }
 
 function renderResults(container, poll) {

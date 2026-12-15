@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Raffle · WowPoll</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700&family=Open+Sans:wght@400;600;700&display=swap">
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/static/icons/favicon-16x16.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png">
+  <link rel="manifest" href="/static/icons/site.webmanifest">
+  <meta name="theme-color" content="#4f3f27">
+  <meta property="og:title" content="Enter the giveaway on WowPoll">
+  <meta property="og:description" content="Enter once with your chat name. The winner is drawn live on stream.">
+  <meta property="og:image" content="https://wowpoll.com/static/icons/android-chrome-512x512.png">
+</head>
+<body>
+  <main class="wrap">
+    <header class="topbar">
+      <a class="brand" href="/"><img class="logo" src="/static/icons/android-chrome-192x192.png" alt="" width="52" height="52">WowPoll</a>
+      <nav class="tabs"><a href="/">Poll</a><a href="/tier">Tier List</a><a href="/raffle" class="active">Raffle</a></nav>
+    </header>
+    <div id="app"><p class="center">Loading raffle…</p></div>
+  </main>
+
+  <script src="/static/common.js"></script>
+  <script>
+    const id = location.pathname.split("/")[2];
+    const saved = MyPolls.get(id);
+    const admin = saved && saved.kind === "raffle" ? saved : null;
+    let r = null, me = undefined, seenSeq = null, spinning = false, entryList = [];
+
+    function shell() {
+      $("#app").innerHTML = `
+        <h1 id="title"></h1>
+        <p class="sub" id="hint"></p>
+        <div class="card" id="viewer"></div>
+        <p class="error" id="err"></p>
+        ${admin ? `
+        <div class="card admin" style="border-style:solid">
+          <h3>Your raffle dashboard</h3>
+          <div class="reel idle" id="reel"></div>
+          <div class="row" style="margin-top:14px">
+            <button class="btn primary" id="draw">Draw winner</button>
+            <button class="btn" id="toggle"></button>
+            <button class="btn small" id="copyLink">Copy entry link</button>
+            <button class="btn small" id="copyOverlay">Copy OBS overlay URL</button>
+          </div>
+          <div class="winners" id="winners"></div>
+          <h3 style="margin-top:20px">Entrants <span class="count" id="entCount"></span></h3>
+          <input id="filter" type="text" placeholder="Find a name…" style="padding:9px 12px;font-size:14px">
+          <div class="entrants" id="entrants"></div>
+        </div>` : ""}`;
+      if (admin) {
+        const url = `${location.origin}/r/${id}`;
+        $("#copyLink").onclick = () => copy(url, "Entry link copied!");
+        $("#copyOverlay").onclick = () => copy(`${url}/overlay`, "Overlay URL copied! Add it as a Browser Source in OBS.");
+        $("#draw").onclick = draw;
+        $("#toggle").onclick = () => adminAction(r.closed ? "open" : "close").then(() => toast(r.closed ? "Entries closed" : "Entries reopened"));
+        $("#filter").addEventListener("input", renderEntrants);
+        reelIdle($("#reel"), "Ready to draw");
+      }
+    }
+
+    function renderViewer() {
+      const v = $("#viewer");
+      const won = me && me.won;
+      let body;
+      if (admin) {
+        body = `<p style="margin:0;text-align:center;font-size:15px;color:var(--muted)">Entry link: <b style="color:var(--gold)">${esc(location.host)}/r/${esc(id)}</b></p>`;
+      } else if (won) {
+        body = `<div class="you-won"><b>🎉 You won!</b>Say it in chat so the streamer can find you.</div>`;
+      } else if (me && me.removed) {
+        body = `<p style="margin:0;text-align:center">Your entry was removed by the streamer.</p>`;
+      } else if (me) {
+        body = `<p style="margin:0;text-align:center;font-size:18px">You're in as <b style="color:var(--gold)">${esc(me.name)}</b>. Good luck! 🍀<br><span style="color:var(--muted);font-size:14px">Watch the stream for the draw.</span></p>`;
+      } else if (r.closed) {
+        body = `<p style="margin:0;text-align:center">Entries are closed.</p>`;
+      } else {
+        body = `<form id="enter" autocomplete="off">
+            <label class="field-label" for="name">Your chat name</label>
+            <div class="inline">
+              <input id="name" type="text" maxlength="25" placeholder="Exactly as it shows in chat" required>
+              <button class="btn primary" type="submit">Enter</button>
+            </div>
+          </form>`;
+      }
+      const sig = body;
+      if (v.dataset.sig !== sig) {
+        v.innerHTML = `${body}
+          <div class="meta" style="margin-top:18px"><span><span class="big-count" id="cnt"></span></span><span id="status"></span></div>`;
+        v.dataset.sig = sig;
+        const f = $("#enter");
+        if (f) f.addEventListener("submit", enter);
+      }
+      $("#cnt").innerHTML = `${r.entries.toLocaleString()}<small>${r.entries === 1 ? "entry" : "entries"}</small>`;
+      $("#status").innerHTML = r.closed
+        ? `<span class="pill closed">Entries closed</span>`
+        : `<span class="pill"><span class="live"></span>Open</span>`;
+    }
+
+    function renderWinners() {
+      if (!admin) return;
+      $("#winners").innerHTML = r.draws.slice().reverse().map(d =>
+        `<div class="winner"><span class="n">#${d.seq}</span>${esc(d.name)}</div>`).join("");
+    }
+
+    function renderEntrants() {
+      if (!admin) return;
+      const f = ($("#filter").value || "").toLowerCase();
+      const active = entryList.filter(e => !e.removed).length;
+      $("#entCount").textContent = `(${active})`;
+      $("#entrants").innerHTML = entryList
+        .filter(e => !f || e.name.toLowerCase().includes(f))
+        .slice(0, 500)
+        .map(e => `<div class="entrant ${e.removed ? "removed" : ""}"><span title="${esc(e.name)}">${esc(e.name)}</span>${e.removed ? "" : `<button class="x" data-e="${e.entry_id}" title="Remove entry">&times;</button>`}</div>`)
+        .join("");
+      $("#entrants").querySelectorAll(".x").forEach(b => b.onclick = () =>
+        adminAction("remove", b.dataset.e).then(() => toast("Entry removed")));
+    }
+
+    function render() {
+      document.title = `${r.title} · WowPoll`;
+      $("#title").textContent = r.title;
+      $("#hint").textContent = admin
+        ? "Share the entry link. When you're ready, hit Draw winner (the overlay spins too)."
+        : "Giveaway! Enter once with your chat name. The winner is drawn live on stream.";
+      renderViewer();
+      renderWinners();
+      if (admin) {
+        $("#toggle").textContent = r.closed ? "Reopen entries" : "Close entries";
+        const last = r.draws[r.draws.length - 1];
+        if (!spinning && last && seenSeq === null) reelShow($("#reel"), last.name);
+      }
+      const last = r.draws[r.draws.length - 1];
+      if (seenSeq === null) seenSeq = last ? last.seq : 0;
+    }
+
+    async function load(withMe) {
+      try {
+        const first = !r;
+        const data = await api(`/api/raffles/${id}${first || withMe ? "?me=1" : ""}`);
+        if (first || withMe) me = data.me;
+        r = data;
+        if (!$("#title")) { shell(); if (admin) adminAction("list").catch(() => {}); }
+        render();
+        // A viewer's "You won" banner appears when a new draw includes them.
+        const last = r.draws[r.draws.length - 1];
+        if (!admin && me && !me.won && last && last.seq > seenSeq) { seenSeq = last.seq; load(true); }
+      } catch (err) {
+        if (err.status === 404) {
+          clearInterval(timer);
+          $("#app").innerHTML = `<h1>Raffle not found</h1><p class="sub">This link may be wrong or the raffle was removed.</p><a class="btn primary" href="/raffle">Run a raffle</a>`;
+        }
+      }
+    }
+
+    async function enter(e) {
+      e.preventDefault();
+      $("#err").textContent = "";
+      const name = $("#name").value.trim();
+      if (!name) return;
+      try {
+        const data = await api(`/api/raffles/${id}/enter`, { method: "POST", body: JSON.stringify({ name }) });
+        r = data; me = data.me;
+        render();
+        toast("You're in!");
+      } catch (err) {
+        $("#err").textContent = err.message;
+        if (err.status === 410) load();
+      }
+    }
+
+    async function adminAction(action, entry_id) {
+      const data = await api(`/api/raffles/${id}/admin`, {
+        method: "POST", body: JSON.stringify({ admin_token: admin.token, action, entry_id: entry_id || null }),
+      });
+      r = data; entryList = data.entry_list;
+      render(); renderEntrants();
+      return data;
+    }
+
+    async function draw() {
+      if (spinning) return;
+      $("#err").textContent = "";
+      $("#draw").disabled = true;
+      try {
+        const data = await adminAction("draw");
+        spinning = true;
+        seenSeq = data.winner.seq;
+        await spinReel($("#reel"), data.reel.length ? data.reel : entryList.map(e => e.name), data.winner.name);
+        toast(`Winner: ${data.winner.name}`);
+      } catch (err) {
+        $("#err").textContent = err.message;
+      } finally {
+        spinning = false;
+        $("#draw").disabled = false;
+        $("#draw").textContent = "Draw again";
+      }
+    }
+
+    load();
+    const timer = setInterval(() => {
+      if (document.hidden) return;
+      if (admin && !spinning) adminAction("list").catch(() => {});
+      else if (!admin) load();
+    }, 3000);
+  </script>
+</body>
+</html>

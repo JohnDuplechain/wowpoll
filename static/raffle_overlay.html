@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Raffle Overlay</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700&family=Open+Sans:wght@400;600;700&display=swap">
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32x32.png">
+  <style>
+    /* Transparent background for an OBS Browser Source. Add ?bg=1 for a solid panel. */
+    html, body { background: transparent !important; min-height: 0; }
+    body::before { display: none; }
+    body { padding: 16px; }
+    .ov { max-width: 560px; }
+    body.solid .ov { background: rgba(8, 40, 56, .92); border: 1px solid var(--line); border-radius: 14px; padding: 18px; }
+    .ov h1 { font-size: 26px; margin-bottom: 12px; }
+    .ov .label { font: 700 12px var(--display); letter-spacing: .14em; text-transform: uppercase; color: var(--gold); margin-bottom: 6px; text-shadow: 0 1px 4px rgba(0,0,0,.8); }
+    .ov .foot { margin-top: 10px; display: flex; justify-content: space-between; align-items: baseline; font-weight: 600; font-size: 15px; text-shadow: 0 2px 6px rgba(0, 0, 0, .8); }
+    .ov .foot .url { color: var(--gold); }
+  </style>
+</head>
+<body>
+  <div class="ov">
+    <h1 id="t"></h1>
+    <div class="label" id="label">Giveaway</div>
+    <div class="reel idle" id="reel"></div>
+    <div class="foot"><span class="url" id="url"></span><span id="count"></span></div>
+  </div>
+  <script src="/static/common.js"></script>
+  <script>
+    const id = location.pathname.split("/")[2];
+    if (new URLSearchParams(location.search).has("bg")) document.body.classList.add("solid");
+    $("#url").textContent = `Enter: ${location.host}/r/${id}`;
+    let seen = null, spinning = false;
+    async function load() {
+      if (spinning) return;
+      try {
+        const r = await api(`/api/raffles/${id}`);
+        $("#t").textContent = r.title;
+        $("#count").textContent = `${r.entries.toLocaleString()} ${r.entries === 1 ? "entry" : "entries"}${r.closed ? " · closed" : ""}`;
+        const last = r.draws[r.draws.length - 1];
+        if (seen === null) {
+          // first load: show the latest winner (if any) without spinning
+          seen = last ? last.seq : 0;
+          if (last) { $("#label").textContent = `Winner #${last.seq}`; reelShow($("#reel"), last.name); }
+          else reelIdle($("#reel"), r.closed ? "Entries closed" : "Type your name at the link below");
+        } else if (last && last.seq > seen) {
+          seen = last.seq;
+          spinning = true;
+          $("#label").textContent = "Drawing…";
+          await spinReel($("#reel"), r.reel, last.name);
+          $("#label").textContent = `Winner #${last.seq}`;
+          spinning = false;
+        } else if (!last) {
+          reelIdle($("#reel"), r.closed ? "Entries closed" : "Type your name at the link below");
+        }
+      } catch { spinning = false; }
+    }
+    load();
+    setInterval(load, 1500);
+  </script>
+</body>
+</html>

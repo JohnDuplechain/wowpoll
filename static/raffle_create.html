@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Raffle · WowPoll</title>
+  <meta name="description" content="Run a giveaway for your chat: one entry each, a live spin, and a fair random winner.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700&family=Open+Sans:wght@400;600;700&display=swap">
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/static/icons/favicon-16x16.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png">
+  <link rel="manifest" href="/static/icons/site.webmanifest">
+  <meta name="theme-color" content="#4f3f27">
+  <meta property="og:title" content="WowPoll Raffles">
+  <meta property="og:description" content="Run a giveaway for your chat with a live spin and a fair random winner.">
+  <meta property="og:image" content="https://wowpoll.com/static/icons/android-chrome-512x512.png">
+</head>
+<body>
+  <main class="wrap">
+    <header class="topbar">
+      <a class="brand" href="/"><img class="logo" src="/static/icons/android-chrome-192x192.png" alt="" width="52" height="52">WowPoll</a>
+      <nav class="tabs"><a href="/">Poll</a><a href="/tier">Tier List</a><a href="/raffle" class="active">Raffle</a></nav>
+    </header>
+    <h1>Run a giveaway.</h1>
+    <p class="sub">Drop the link, chat enters once with their name, and you spin for a fair random winner live on stream.</p>
+
+    <form id="form" class="card" autocomplete="off">
+      <label class="field-label" for="title">What are you giving away?</label>
+      <input id="title" class="question" type="text" maxlength="120" placeholder="30 days of game time" required autofocus>
+      <button id="create" class="btn primary big" type="submit">Create raffle</button>
+      <p id="err" class="error"></p>
+    </form>
+
+    <section id="recent" class="recent" hidden>
+      <h2>Your recent creations</h2>
+      <div id="recentList"></div>
+    </section>
+  </main>
+
+  <script src="/static/common.js"></script>
+  <script>
+    $("#form").addEventListener("submit", async e => {
+      e.preventDefault();
+      const title = $("#title").value.trim();
+      $("#err").textContent = "";
+      if (!title) return ($("#err").textContent = "Say what you're giving away.");
+      const btn = $("#create");
+      btn.disabled = true; btn.textContent = "Creating…";
+      try {
+        const { id, admin_token } = await api("/api/raffles", { method: "POST", body: JSON.stringify({ title }) });
+        MyPolls.save(id, { token: admin_token, question: title, created: Date.now(), kind: "raffle" });
+        await copy(`${location.origin}/r/${id}`, "Entry link copied!");
+        location.href = `/r/${id}`;   // the raffle page doubles as your dashboard
+      } catch (err) {
+        $("#err").textContent = err.message;
+        btn.disabled = false; btn.textContent = "Create raffle";
+      }
+    });
+    renderRecentList($("#recent"), $("#recentList"));
+  </script>
+</body>
+</html>

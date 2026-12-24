@@ -892,3 +892,4 @@ def health():
 
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+app.mount("/jewelry", StaticFiles(directory=BASE / "images", html=True), name="jewelry")
